@@ -7,8 +7,10 @@ mod rootpath;
 mod selfexec;
 mod workload;
 
+use std::ffi::OsString;
+
 use anyhow::Result;
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Arg, ArgAction, Args, Command, CommandFactory, Parser, Subcommand};
 use libcontainer::syscall::syscall::create_syscall;
 use liboci_cli::{CommonCmd, GlobalOpts, StandardCmd};
 
@@ -70,11 +72,14 @@ fn main() -> Result<()> {
     //
     // The fix is to re-execute youki from a view of the binary that cannot be written to.
     // Because the final step is re-execution, this needs to be done at the beginning of this
-    // process.
+    // process. The container reaches the binary through a youki process inside it, so the
+    // commands that start none skip it. runc draws the same line: it protects only `runc init`.
     //
     // Ref: https://github.com/opencontainers/runc/commit/0a8e4117e7f715d5fbeef398405813ce8e88558b
     // Ref: https://github.com/lxc/lxc/commit/6400238d08cdf1ca20d49bafb85f4e224348bf9d
-    selfexec::ensure_protected()?;
+    if starts_container_process(std::env::args_os()) {
+        selfexec::ensure_protected()?;
+    }
 
     let opts = Opts::parse();
     if opts.version {
@@ -153,11 +158,96 @@ fn main() -> Result<()> {
     cmd_result
 }
 
+/// Subcommands that start no process inside a container.
+const NO_CONTAINER_PROCESS: &[&str] = &[
+    "checkpointt",
+    "completion",
+    "delete",
+    "events",
+    "features",
+    "info",
+    "kill",
+    "list",
+    "pause",
+    "ps",
+    "resume",
+    "spec",
+    "start",
+    "state",
+    "update",
+];
+
+/// Whether the command line may start a process inside a container. Such a
+/// process runs youki's code until it executes the container's command.
+///
+/// This reads only the global options and the subcommand's name. Building the
+/// options of every subcommand, as `Opts::parse` does, would make `create`,
+/// `run` and `exec` pay for it twice, once before the re-exec. An unknown
+/// subcommand and a command line that does not parse count as starting one.
+fn starts_container_process(args: impl IntoIterator<Item = OsString>) -> bool {
+    let command = YoukiExtendOpts::augment_args(GlobalOpts::augment_args(Command::new("youki")))
+        .arg(
+            Arg::new("version")
+                .short('v')
+                .long("version")
+                .action(ArgAction::SetTrue),
+        )
+        .allow_external_subcommands(true);
+    match command.try_get_matches_from(args) {
+        Ok(matches) => matches
+            .subcommand_name()
+            .is_some_and(|name| !NO_CONTAINER_PROCESS.contains(&name)),
+        Err(_) => true,
+    }
+}
+
 /// Logs the error, and also prints it to stderr when the log goes to a file
 /// (`--log`), as runc and crun do. Without `--log` the log is already stderr.
 fn report_error(e: &anyhow::Error, log_to_file: bool) {
     tracing::error!("error in executing command: {:?}", e);
     if log_to_file {
         eprintln!("Error: {e:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn protects(args: &[&str]) -> bool {
+        starts_container_process(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn protects_commands_that_start_a_container_process() {
+        assert!(protects(&["youki", "create", "-b", "bundle", "id"]));
+        assert!(protects(&["youki", "--root", "start", "create", "id"]));
+        assert!(protects(&["youki", "--log-level", "debug", "run", "id"]));
+        assert!(protects(&["youki", "exec", "id", "true"]));
+        assert!(protects(&["youki", "no-such-command"]));
+        assert!(protects(&["youki", "--no-such-option", "start", "id"]));
+    }
+
+    #[test]
+    fn skips_commands_that_start_no_container_process() {
+        assert!(!protects(&["youki", "--version"]));
+        assert!(!protects(&["youki", "--root", "create", "start", "id"]));
+        assert!(!protects(&["youki", "state", "id"]));
+        assert!(!protects(&["youki", "kill", "id", "KILL"]));
+        assert!(!protects(&["youki", "delete", "-f", "id"]));
+        assert!(!protects(&["youki", "list"]));
+    }
+
+    #[test]
+    fn every_subcommand_is_decided() {
+        for subcommand in Opts::command().get_subcommands() {
+            let name = subcommand.get_name();
+            let starts = matches!(name, "create" | "run" | "exec");
+            assert_eq!(
+                NO_CONTAINER_PROCESS.contains(&name),
+                !starts,
+                "decide whether `{name}` starts a process inside a container"
+            );
+        }
     }
 }
